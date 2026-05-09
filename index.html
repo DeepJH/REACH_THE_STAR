@@ -131,8 +131,8 @@
       align-items: center;
       justify-content: center;
       padding: 22px;
-      background: rgba(4, 7, 14, 0.62);
-      backdrop-filter: blur(9px);
+      background: rgba(4, 7, 14, 0.24);
+      backdrop-filter: blur(2px);
     }
 
     .overlay.show {
@@ -144,7 +144,7 @@
       padding: 22px;
       border: 1px solid rgba(255, 255, 255, 0.12);
       border-radius: 8px;
-      background: var(--panel-strong);
+      background: rgba(13, 18, 30, 0.68);
       box-shadow: 0 22px 80px rgba(0, 0, 0, 0.45);
       text-align: center;
     }
@@ -379,6 +379,8 @@
       const SHOCKWAVE_POWER_SCALE = 1.5;
       const START_TIME_REWARD = 1000;
       const TIME_REWARD_TICK_MS = 100;
+      const DEATH_SHOCKWAVE_RADIUS = 360;
+      const DEATH_SHOCKWAVE_POWER = 2.25;
 
       const state = {
         engine: null,
@@ -401,6 +403,9 @@
         startedAt: 0,
         timeReward: START_TIME_REWARD,
         dead: false,
+        playerVisible: true,
+        explosionStartedAt: 0,
+        deathOverlayTimer: null,
         dragging: false,
         activePointerId: null,
         dragStart: null,
@@ -409,6 +414,8 @@
         lastTapAt: 0,
         lastTapPoint: null,
         shockwaves: [],
+        juiceParticles: [],
+        playerFragments: [],
         lastTime: 0
       };
 
@@ -545,6 +552,12 @@
         state.startedAt = performance.now();
         state.timeReward = START_TIME_REWARD;
         state.dead = false;
+        state.playerVisible = true;
+        state.explosionStartedAt = 0;
+        if (state.deathOverlayTimer) {
+          clearTimeout(state.deathOverlayTimer);
+          state.deathOverlayTimer = null;
+        }
         state.dragging = false;
         state.activePointerId = null;
         state.dragStart = null;
@@ -553,6 +566,8 @@
         state.lastTapAt = 0;
         state.lastTapPoint = null;
         state.shockwaves = [];
+        state.juiceParticles = [];
+        state.playerFragments = [];
         state.lastTime = performance.now();
         overlay.classList.remove("show");
         hint.classList.remove("fade");
@@ -718,7 +733,12 @@
       }
 
       function tickWorld() {
-        if (state.dead) return;
+        updateEffects();
+
+        if (state.dead) {
+          updateHud();
+          return;
+        }
 
         const player = state.player;
         const speed = Vector.magnitude(player.velocity);
@@ -741,9 +761,6 @@
           coin.plugin.spin += 0.08;
         }
 
-        const now = performance.now();
-        state.shockwaves = state.shockwaves.filter((wave) => now - wave.createdAt < 360);
-
         updateHud();
       }
 
@@ -761,7 +778,9 @@
         if (state.dead) return;
         state.dead = true;
         state.dragging = false;
+        state.activePointerId = null;
         updateDragLine();
+        explodePlayer();
         state.best = Math.max(state.best, state.score);
         localStorage.setItem("reach-the-star-best", String(state.best));
         deathText.textContent = message;
@@ -769,7 +788,24 @@
         finalCoinsEl.textContent = String(state.coinCount);
         finalBestEl.textContent = String(state.best);
         bestEl.textContent = String(state.best);
-        overlay.classList.add("show");
+        state.deathOverlayTimer = setTimeout(() => {
+          overlay.classList.add("show");
+          state.deathOverlayTimer = null;
+        }, 760);
+      }
+
+      function updateEffects() {
+        const now = performance.now();
+        state.shockwaves = state.shockwaves.filter((wave) => now - wave.createdAt < wave.duration);
+        state.juiceParticles = state.juiceParticles.filter((particle) => now - particle.createdAt < particle.life);
+
+        for (const particle of state.juiceParticles) {
+          const age = (now - particle.createdAt) / 1000;
+          particle.x += particle.vx;
+          particle.y += particle.vy;
+          particle.vx *= 0.985;
+          particle.vy += 0.22 + age * 0.01;
+        }
       }
 
       function updateHud() {
@@ -888,10 +924,22 @@
 
       function releaseShockwave() {
         const origin = state.player.position;
-        const radius = 245;
+        applyShockwave(origin, 245, SHOCKWAVE_POWER_SCALE, state.player);
+        Body.applyForce(state.player, state.player.position, { x: 0, y: -0.018 * SHOCKWAVE_POWER_SCALE * state.player.mass });
+        state.shockwaves.push({
+          x: origin.x,
+          y: origin.y,
+          createdAt: performance.now(),
+          radius: 245,
+          duration: 360,
+          color: "#63e5ff"
+        });
+      }
+
+      function applyShockwave(origin, radius, power, ignoredBody = null) {
         const bodies = Composite.allBodies(state.engine.world);
         for (const body of bodies) {
-          if (body.isStatic || body === state.player || body.plugin.kind === "finish") continue;
+          if (body.isStatic || body === ignoredBody || body.plugin.kind === "finish") continue;
           const offset = Vector.sub(body.position, origin);
           const distance = Math.max(1, Vector.magnitude(offset));
           if (distance > radius) continue;
@@ -899,18 +947,80 @@
           const direction = Vector.normalise(offset);
           const falloff = 1 - distance / radius;
           const massFactor = clamp(4 / Math.max(1, body.mass), 0.28, 1.35);
-          const impulse = Vector.mult(direction, 0.055 * SHOCKWAVE_POWER_SCALE * falloff * massFactor * body.mass);
+          const impulse = Vector.mult(direction, 0.055 * power * falloff * massFactor * body.mass);
           Body.applyForce(body, body.position, impulse);
           Body.setAngularVelocity(body, body.angularVelocity + (Math.random() - 0.5) * 0.24 * falloff);
         }
+      }
 
-        Body.applyForce(state.player, state.player.position, { x: 0, y: -0.018 * SHOCKWAVE_POWER_SCALE * state.player.mass });
+      function explodePlayer() {
+        if (!state.playerVisible) return;
+
+        const origin = { x: state.player.position.x, y: state.player.position.y };
+        const velocity = { x: state.player.velocity.x, y: state.player.velocity.y };
+        state.playerVisible = false;
+        state.explosionStartedAt = performance.now();
+        Composite.remove(state.engine.world, state.player);
+
+        applyShockwave(origin, DEATH_SHOCKWAVE_RADIUS, DEATH_SHOCKWAVE_POWER, null);
         state.shockwaves.push({
           x: origin.x,
           y: origin.y,
           createdAt: performance.now(),
-          radius
+          radius: DEATH_SHOCKWAVE_RADIUS,
+          duration: 540,
+          color: "#ff4d61"
         });
+
+        const fragmentCount = 15 + Math.floor(Math.random() * 8);
+        for (let i = 0; i < fragmentCount; i += 1) {
+          const angle = Math.random() * Math.PI * 2;
+          const distance = rand(2, 18);
+          const x = origin.x + Math.cos(angle) * distance;
+          const y = origin.y + Math.sin(angle) * distance;
+          const sides = Math.random() < 0.55 ? 3 : Math.floor(rand(4, 7));
+          const radius = rand(5, 13);
+          const fragment = Bodies.polygon(x, y, sides, radius, {
+            friction: 0.72,
+            frictionStatic: 0.8,
+            frictionAir: 0.015,
+            restitution: 0.34,
+            density: 0.0014,
+            collisionFilter: {
+              category: CATEGORY_SCENERY,
+              mask: CATEGORY_SCENERY | CATEGORY_SENSOR
+            }
+          });
+          fragment.plugin.kind = "playerFragment";
+          fragment.plugin.color = choice(["#63e5ff", "#8af3ff", "#35bde8", "#f8fbff"]);
+          fragment.plugin.createdAt = performance.now();
+
+          const burstSpeed = rand(8, 19);
+          Body.setVelocity(fragment, {
+            x: velocity.x * 0.35 + Math.cos(angle) * burstSpeed,
+            y: velocity.y * 0.35 + Math.sin(angle) * burstSpeed - rand(2, 8)
+          });
+          Body.setAngularVelocity(fragment, rand(-0.45, 0.45));
+          state.playerFragments.push(fragment);
+          state.bodies.push(fragment);
+          Composite.add(state.engine.world, fragment);
+        }
+
+        const particleCount = 54;
+        for (let i = 0; i < particleCount; i += 1) {
+          const angle = Math.random() * Math.PI * 2;
+          const speed = rand(2.5, 11);
+          state.juiceParticles.push({
+            x: origin.x + rand(-8, 8),
+            y: origin.y + rand(-8, 8),
+            vx: Math.cos(angle) * speed + velocity.x * 0.08,
+            vy: Math.sin(angle) * speed + velocity.y * 0.08,
+            r: rand(2, 7),
+            color: choice(["#63e5ff", "#b7f7ff", "#ffffff", "#ff4d61"]),
+            life: rand(520, 980),
+            createdAt: performance.now()
+          });
+        }
       }
 
       function updateCamera() {
@@ -928,6 +1038,7 @@
         ctx.save();
         ctx.translate(-state.cameraX, -state.cameraY);
         drawWorld();
+        drawJuiceParticles();
         drawShockwaves();
         ctx.restore();
 
@@ -975,7 +1086,9 @@
           drawBody(body);
         }
         drawStartArrow();
-        drawPlayer(state.player);
+        if (state.playerVisible) {
+          drawPlayer(state.player);
+        }
       }
 
       function drawBody(body) {
@@ -1015,6 +1128,9 @@
         } else if (kind === "hazard") {
           ctx.fillStyle = "#dce6f8";
           ctx.strokeStyle = "#ff4d61";
+        } else if (kind === "playerFragment") {
+          ctx.fillStyle = body.plugin.color || "#63e5ff";
+          ctx.strokeStyle = "#e8fbff";
         } else if (kind === "plank") {
           ctx.fillStyle = "#8d6a48";
           ctx.strokeStyle = "#caa273";
@@ -1135,20 +1251,42 @@
       function drawShockwaves() {
         const now = performance.now();
         for (const wave of state.shockwaves) {
-          const t = clamp((now - wave.createdAt) / 360, 0, 1);
+          const t = clamp((now - wave.createdAt) / wave.duration, 0, 1);
           const radius = 32 + wave.radius * t;
           ctx.save();
-          ctx.globalAlpha = (1 - t) * 0.72;
-          ctx.strokeStyle = "#63e5ff";
-          ctx.lineWidth = 8 - t * 5;
+          ctx.globalAlpha = (1 - t) * 0.76;
+          ctx.strokeStyle = wave.color || "#63e5ff";
+          ctx.lineWidth = 12 - t * 8;
           ctx.beginPath();
           ctx.arc(wave.x, wave.y, radius, 0, Math.PI * 2);
           ctx.stroke();
           ctx.globalAlpha = (1 - t) * 0.2;
-          ctx.fillStyle = "#63e5ff";
+          ctx.fillStyle = wave.color || "#63e5ff";
           ctx.beginPath();
           ctx.arc(wave.x, wave.y, radius * 0.55, 0, Math.PI * 2);
           ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      function drawJuiceParticles() {
+        const now = performance.now();
+        for (const particle of state.juiceParticles) {
+          const t = clamp((now - particle.createdAt) / particle.life, 0, 1);
+          ctx.save();
+          ctx.globalAlpha = 1 - t;
+          ctx.fillStyle = particle.color;
+          ctx.beginPath();
+          ctx.arc(particle.x, particle.y, particle.r * (1 - t * 0.35), 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.globalAlpha = (1 - t) * 0.34;
+          ctx.strokeStyle = particle.color;
+          ctx.lineWidth = Math.max(1, particle.r * 0.5);
+          ctx.beginPath();
+          ctx.moveTo(particle.x, particle.y);
+          ctx.lineTo(particle.x - particle.vx * 2.5, particle.y - particle.vy * 2.5);
+          ctx.stroke();
           ctx.restore();
         }
       }
