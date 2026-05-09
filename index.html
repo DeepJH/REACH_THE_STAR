@@ -93,7 +93,7 @@
 
     .scoreboard {
       display: grid;
-      grid-template-columns: repeat(3, minmax(58px, auto));
+      grid-template-columns: repeat(4, minmax(58px, auto));
       gap: 6px;
       padding: 8px;
       border-radius: 8px;
@@ -280,7 +280,7 @@
       }
 
       .scoreboard {
-        grid-template-columns: repeat(3, 48px);
+        grid-template-columns: repeat(2, 48px);
         gap: 5px;
         padding: 6px;
       }
@@ -311,6 +311,7 @@
     <div class="scoreboard" aria-live="polite">
       <div class="meter"><span>Score</span><strong id="score">0</strong></div>
       <div class="meter"><span>Coins</span><strong id="coins">0</strong></div>
+      <div class="meter"><span>Time Reward</span><strong id="timeLeft">1000</strong></div>
       <div class="meter"><span>Best</span><strong id="best">0</strong></div>
     </div>
   </div>
@@ -340,6 +341,7 @@
       const ctx = canvas.getContext("2d");
       const scoreEl = document.getElementById("score");
       const coinsEl = document.getElementById("coins");
+      const timeLeftEl = document.getElementById("timeLeft");
       const bestEl = document.getElementById("best");
       const finalScoreEl = document.getElementById("finalScore");
       const finalCoinsEl = document.getElementById("finalCoins");
@@ -373,6 +375,10 @@
       const CATEGORY_SENSOR = 0x0004;
       const BLOCK_SIZE_SCALE = 0.8;
       const BODY_DENSITY_SCALE = 0.5;
+      const LAUNCH_POWER_SCALE = 0.8;
+      const SHOCKWAVE_POWER_SCALE = 1.5;
+      const START_TIME_REWARD = 1000;
+      const TIME_REWARD_TICK_MS = 100;
 
       const state = {
         engine: null,
@@ -388,9 +394,12 @@
         cameraX: 0,
         cameraY: 0,
         worldEndX: 0,
+        startArrow: null,
         score: 0,
         coinCount: 0,
         best: Number(localStorage.getItem("reach-the-star-best") || 0),
+        startedAt: 0,
+        timeReward: START_TIME_REWARD,
         dead: false,
         dragging: false,
         activePointerId: null,
@@ -530,8 +539,11 @@
         state.grounds = [];
         state.cameraX = 0;
         state.cameraY = 0;
+        state.startArrow = null;
         state.score = 0;
         state.coinCount = 0;
+        state.startedAt = performance.now();
+        state.timeReward = START_TIME_REWARD;
         state.dead = false;
         state.dragging = false;
         state.activePointerId = null;
@@ -547,6 +559,7 @@
         updateDragLine();
 
         const baseY = 760;
+        state.startArrow = { x: 112, y: baseY - 248 };
         const base = Bodies.rectangle(3600, baseY + 60, 7600, 120, {
           isStatic: true,
           friction: 0.96,
@@ -584,7 +597,7 @@
         });
         state.player.plugin.kind = "player";
 
-        const startBlock = applyBodyStyle(makeRect(155, baseY - 42, 170 * BLOCK_SIZE_SCALE, 70 * BLOCK_SIZE_SCALE), "block");
+        const startBlock = applyBodyStyle(makeRect(225, baseY - 42, 170 * BLOCK_SIZE_SCALE, 70 * BLOCK_SIZE_SCALE), "block");
 
         generateLevel(baseY);
 
@@ -714,8 +727,11 @@
           Body.setVelocity(player, Vector.mult(Vector.normalise(player.velocity), maxSpeed));
         }
 
+        const elapsedTicks = Math.floor((performance.now() - state.startedAt) / TIME_REWARD_TICK_MS);
+        state.timeReward = START_TIME_REWARD - elapsedTicks;
         const distanceScore = Math.max(0, Math.floor(player.position.x * 0.12));
-        state.score = Math.max(state.score, distanceScore + state.coinCount * 100);
+        const coinScore = state.coinCount * 100;
+        state.score = distanceScore + coinScore + state.timeReward;
 
         if (player.position.y > 1040 || player.position.x < -260) {
           die("You fell out of the course.");
@@ -759,7 +775,12 @@
       function updateHud() {
         scoreEl.textContent = String(state.score);
         coinsEl.textContent = String(state.coinCount);
+        timeLeftEl.textContent = formatTimeReward(state.timeReward);
         bestEl.textContent = String(state.best);
+      }
+
+      function formatTimeReward(value) {
+        return String(value);
       }
 
       function screenToWorld(point) {
@@ -829,7 +850,7 @@
         if (length > 12) {
           const strength = clamp(length, 0, 170) / 170;
           const direction = Vector.normalise({ x: -dx, y: -dy });
-          const launch = Vector.mult(direction, 9 + strength * 16);
+          const launch = Vector.mult(direction, (9 + strength * 16) * LAUNCH_POWER_SCALE);
           Body.setVelocity(state.player, {
             x: state.player.velocity.x * 0.28 + launch.x,
             y: state.player.velocity.y * 0.18 + launch.y
@@ -878,12 +899,12 @@
           const direction = Vector.normalise(offset);
           const falloff = 1 - distance / radius;
           const massFactor = clamp(4 / Math.max(1, body.mass), 0.28, 1.35);
-          const impulse = Vector.mult(direction, 0.055 * falloff * massFactor * body.mass);
+          const impulse = Vector.mult(direction, 0.055 * SHOCKWAVE_POWER_SCALE * falloff * massFactor * body.mass);
           Body.applyForce(body, body.position, impulse);
           Body.setAngularVelocity(body, body.angularVelocity + (Math.random() - 0.5) * 0.24 * falloff);
         }
 
-        Body.applyForce(state.player, state.player.position, { x: 0, y: -0.018 * state.player.mass });
+        Body.applyForce(state.player, state.player.position, { x: 0, y: -0.018 * SHOCKWAVE_POWER_SCALE * state.player.mass });
         state.shockwaves.push({
           x: origin.x,
           y: origin.y,
@@ -953,6 +974,7 @@
           if (body === state.player) continue;
           drawBody(body);
         }
+        drawStartArrow();
         drawPlayer(state.player);
       }
 
@@ -1080,6 +1102,32 @@
         ctx.lineWidth = 3;
         ctx.beginPath();
         ctx.arc(8, 4, 8, 0.2, 1.7);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawStartArrow() {
+        if (!state.startArrow) return;
+
+        const pulse = Math.sin(performance.now() * 0.006) * 7;
+        const x = state.startArrow.x + pulse;
+        const y = state.startArrow.y;
+
+        ctx.save();
+        ctx.translate(x, y);
+        ctx.fillStyle = "#ffd55a";
+        ctx.strokeStyle = "#fff4a6";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(-34, -14);
+        ctx.lineTo(14, -14);
+        ctx.lineTo(14, -30);
+        ctx.lineTo(52, 0);
+        ctx.lineTo(14, 30);
+        ctx.lineTo(14, 14);
+        ctx.lineTo(-34, 14);
+        ctx.closePath();
+        ctx.fill();
         ctx.stroke();
         ctx.restore();
       }
